@@ -266,7 +266,7 @@ services:
       # Simple Broker -- Uncomment if running SimpleBroker in the container
       #- "7671:7671"
       # Ray Dashboards
-      - "8265:8265"
+      - "8266:8266"
     cap_add:
       - sys_nice
     environment:
