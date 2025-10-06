@@ -272,6 +272,53 @@ class NimClient:
         else:
             raise ValueError("Invalid protocol specified. Must be 'grpc' or 'http'.")
 
+        # Centralized request/response logging for both protocols and both batching paths
+        try:
+            if self.protocol == "grpc":
+                parameters = kwargs.get("parameters", {})
+                output_names = kwargs.get("output_names", ["output"])
+                dtypes = kwargs.get("dtypes", ["FP32"])
+                input_names = kwargs.get("input_names", ["input"])
+
+                serialized_payload = self._serialize_numpy_payload(batch_input)
+                serialized_response = self._serialize_numpy_payload(response)
+
+                self._write_request_log(
+                    protocol="grpc",
+                    model_name=model_name,
+                    endpoint=self._grpc_endpoint,
+                    metadata={
+                        "parameters": parameters,
+                        "output_names": output_names,
+                        "input_names": input_names,
+                        "dtypes": dtypes,
+                        "model_interface": self.model_interface.name(),
+                    },
+                    payload=serialized_payload,
+                    response=serialized_response,
+                )
+            elif self.protocol == "http":
+                sanitized_headers = dict(self.headers) if hasattr(self, "headers") and self.headers else {}
+                if "Authorization" in sanitized_headers:
+                    sanitized_headers["Authorization"] = "***REDACTED***"
+
+                self._write_request_log(
+                    protocol="http",
+                    model_name=model_name,
+                    endpoint=getattr(self, "endpoint_url", None),
+                    metadata={
+                        "headers": sanitized_headers,
+                        "timeout_seconds": self.timeout,
+                        "max_retries": self.max_retries,
+                        "max_429_retries": self.max_429_retries,
+                        "model_interface": self.model_interface.name(),
+                    },
+                    payload=batch_input,
+                    response=response,
+                )
+        except Exception as e:
+            logger.warning(f"Failed to log request/response in _process_batch: {e}")
+
         parsed_output = self.model_interface.parse_output(
             response, protocol=self.protocol, data=batch_data, model_name=model_name, **kwargs
         )
@@ -432,26 +479,7 @@ class NimClient:
         else:
             result = [response.as_numpy(output.name()) for output in outputs]
 
-        # Log the request and response including serialized numpy payloads
-        try:
-            serialized_payload = self._serialize_numpy_payload(formatted_input)
-            serialized_response = self._serialize_numpy_payload(result)
-            self._write_request_log(
-                protocol="grpc",
-                model_name=model_name,
-                endpoint=self._grpc_endpoint,
-                metadata={
-                    "parameters": parameters,
-                    "output_names": output_names,
-                    "input_names": input_names,
-                    "dtypes": dtypes,
-                    "model_interface": self.model_interface.name(),
-                },
-                payload=serialized_payload,
-                response=serialized_response,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to log gRPC request/response: {e}")
+        # Logging handled centrally in _process_batch
 
         return result
 
@@ -525,28 +553,7 @@ class NimClient:
                     result = response.json()
                     logger.debug(f"HTTP inference response: {result}")
 
-                    # Log the request and response
-                    try:
-                        sanitized_headers = dict(self.headers) if hasattr(self, "headers") and self.headers else {}
-                        if "Authorization" in sanitized_headers:
-                            sanitized_headers["Authorization"] = "***REDACTED***"
-                        self._write_request_log(
-                            protocol="http",
-                            model_name=model_name,
-                            endpoint=getattr(self, "endpoint_url", None),
-                            metadata={
-                                "headers": sanitized_headers,
-                                "timeout_seconds": self.timeout,
-                                "final_attempt": attempt + 1,
-                                "max_retries": self.max_retries,
-                                "max_429_retries": self.max_429_retries,
-                                "model_interface": self.model_interface.name(),
-                            },
-                            payload=formatted_input,
-                            response=result,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Failed to log HTTP request/response: {e}")
+                    # Logging handled centrally in _process_batch
 
                     return result
 
