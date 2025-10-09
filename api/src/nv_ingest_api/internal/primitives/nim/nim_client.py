@@ -4,7 +4,7 @@
 
 import hashlib
 import os
-import base64
+
 import json
 import logging
 import threading
@@ -19,6 +19,7 @@ from typing import Optional
 from typing import Tuple, Union
 
 import numpy as np
+import pandas as pd
 import requests
 import tritonclient.grpc as grpcclient
 
@@ -165,14 +166,13 @@ class NimClient:
         for item in formatted_input:
             if isinstance(item, np.ndarray):
                 try:
-                    contiguous = np.ascontiguousarray(item)
-                    data_b64 = base64.b64encode(contiguous.tobytes()).decode("ascii")
                     serialized_items.append(
                         {
                             "type": "ndarray",
-                            "dtype": str(contiguous.dtype),
-                            "shape": list(contiguous.shape),
-                            "data_base64": data_b64,
+                            "dtype": str(item.dtype),
+                            "shape": list(item.shape),
+                            "data": item,
+                            "cast": "numpy",
                         }
                     )
                 except Exception as err:
@@ -180,14 +180,15 @@ class NimClient:
                         {
                             "type": "ndarray",
                             "error": f"failed_to_serialize: {err}",
+                            "cast": "numpy",
                         }
                     )
             else:
                 # Fallback for unknown item types
                 try:
-                    serialized_items.append({"type": str(type(item)), "value": json.loads(json.dumps(item))})
+                    serialized_items.append({"type": str(type(item)), "value": item, "cast": "as-is"})
                 except Exception:
-                    serialized_items.append({"type": str(type(item)), "repr": repr(item)})
+                    serialized_items.append({"type": str(type(item)), "repr": repr(item), "cast": "repr"})
         return serialized_items
 
     def _write_request_log(
@@ -199,8 +200,9 @@ class NimClient:
         metadata: dict,
         payload: Any,
         response: Optional[Any] = None,
+        inference_time: float = 0.0,
     ) -> None:
-        """Write a single request log entry to a JSONL file in a threadsafe manner."""
+        """Write a single request log entry to a pickle (.pkl) file as a single-row DataFrame."""
         request_id = str(uuid.uuid4())
         # Use filename-safe timestamp
         ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
@@ -212,32 +214,18 @@ class NimClient:
             "endpoint": endpoint,
             "metadata": metadata,
             "payload": payload,
+            "inference_time": inference_time,
         }
         if response is not None:
             entry["response"] = response
-        try:
-            line = json.dumps(entry, ensure_ascii=False)
-        except TypeError:
-            # Try to recover by converting non-serializable objects to repr
-            try:
-                entry["payload"] = repr(payload)
-                if response is not None:
-                    entry["response"] = repr(response)
-                line = json.dumps(entry, ensure_ascii=False)
-            except Exception:
-                # Last resort: convert everything problematic to strings
-                entry["payload"] = str(payload)
-                if response is not None:
-                    entry["response"] = str(response)
-                line = json.dumps(entry, ensure_ascii=False)
 
         try:
             # Compose unique per-call filename
             safe_model = (model_name or "model").replace("/", "_")
-            filename = f"{ts}_{protocol}_{safe_model}_{request_id}.json"
+            filename = f"{ts}_{protocol}_{safe_model}_{request_id}.pkl"
             filepath = os.path.join(self._log_dir, filename)
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(line)
+            df = pd.DataFrame([entry])
+            df.to_pickle(filepath)
         except Exception as e:
             logger.warning(f"Failed to write NIM request log: {e}")
 
@@ -261,6 +249,7 @@ class NimClient:
         tuple
             A tuple (parsed_output, batch_data) for subsequent post-processing.
         """
+        t0 = time.perf_counter()
         if self.protocol == "grpc":
             logger.debug("Performing gRPC inference for a batch...")
             response = self._grpc_infer(batch_input, model_name, **kwargs)
@@ -272,13 +261,15 @@ class NimClient:
         else:
             raise ValueError("Invalid protocol specified. Must be 'grpc' or 'http'.")
 
+        t1 = time.perf_counter()
+
         # Centralized request/response logging for both protocols and both batching paths
         try:
             if self.protocol == "grpc":
-                parameters = kwargs.get("parameters", {})
-                output_names = kwargs.get("output_names", ["output"])
-                dtypes = kwargs.get("dtypes", ["FP32"])
-                input_names = kwargs.get("input_names", ["input"])
+                parameters = kwargs.get("parameters")
+                output_names = kwargs.get("output_names")
+                dtypes = kwargs.get("dtypes")
+                input_names = kwargs.get("input_names")
 
                 serialized_payload = self._serialize_numpy_payload(batch_input)
                 serialized_response = self._serialize_numpy_payload(response)
@@ -296,6 +287,7 @@ class NimClient:
                     },
                     payload=serialized_payload,
                     response=serialized_response,
+                    inference_time=t1 - t0,
                 )
             elif self.protocol == "http":
                 sanitized_headers = dict(self.headers) if hasattr(self, "headers") and self.headers else {}
@@ -315,6 +307,7 @@ class NimClient:
                     },
                     payload=batch_input,
                     response=response,
+                    inference_time=t1 - t0,
                 )
         except Exception as e:
             logger.warning(f"Failed to log request/response in _process_batch: {e}")
