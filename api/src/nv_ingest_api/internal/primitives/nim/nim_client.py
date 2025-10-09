@@ -3,11 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import os
+
 import json
 import logging
 import threading
 import time
 import queue
+import uuid
+from datetime import datetime
 from collections import namedtuple
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
@@ -15,6 +19,7 @@ from typing import Optional
 from typing import Tuple, Union
 
 import numpy as np
+import pandas as pd
 import requests
 import tritonclient.grpc as grpcclient
 
@@ -81,6 +86,12 @@ class NimClient:
         self._grpc_endpoint, self._http_endpoint = endpoints
         self._max_batch_sizes = {}
         self._lock = threading.Lock()
+        # Initialize request logging destination (per-call files)
+        self._log_dir = "/workspace/data/call_logs"
+        try:
+            os.makedirs(self._log_dir, exist_ok=True)
+        except Exception as e:
+            logger.warning(f"Failed to ensure request log directory: {e}")
 
         if self.protocol == "grpc":
             if not self._grpc_endpoint:
@@ -146,6 +157,78 @@ class NimClient:
 
             return self._max_batch_sizes[model_name]
 
+    def _serialize_numpy_payload(self, formatted_input: Union[list, list[np.ndarray]]):
+        """Serialize numpy payload(s) for JSON logging, including dtype, shape, and base64-encoded data."""
+        if not isinstance(formatted_input, list):
+            formatted_input = [formatted_input]
+
+        serialized_items = []
+        for item in formatted_input:
+            if isinstance(item, np.ndarray):
+                try:
+                    serialized_items.append(
+                        {
+                            "type": "ndarray",
+                            "dtype": str(item.dtype),
+                            "shape": list(item.shape),
+                            "data": item,
+                            "cast": "numpy",
+                        }
+                    )
+                except Exception as err:
+                    serialized_items.append(
+                        {
+                            "type": "ndarray",
+                            "error": f"failed_to_serialize: {err}",
+                            "cast": "numpy",
+                        }
+                    )
+            else:
+                # Fallback for unknown item types
+                try:
+                    serialized_items.append({"type": str(type(item)), "value": item, "cast": "as-is"})
+                except Exception:
+                    serialized_items.append({"type": str(type(item)), "repr": repr(item), "cast": "repr"})
+        return serialized_items
+
+    def _write_request_log(
+        self,
+        *,
+        protocol: str,
+        model_name: str,
+        endpoint: Optional[str],
+        metadata: dict,
+        payload: Any,
+        response: Optional[Any] = None,
+        inference_time: float = 0.0,
+    ) -> None:
+        """Write a single request log entry to a pickle (.pkl) file as a single-row DataFrame."""
+        request_id = str(uuid.uuid4())
+        # Use filename-safe timestamp
+        ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+        entry = {
+            "request_id": request_id,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "protocol": protocol,
+            "model_name": model_name,
+            "endpoint": endpoint,
+            "metadata": metadata,
+            "payload": payload,
+            "inference_time": inference_time,
+        }
+        if response is not None:
+            entry["response"] = response
+
+        try:
+            # Compose unique per-call filename
+            safe_model = (model_name or "model").replace("/", "_")
+            filename = f"{ts}_{protocol}_{safe_model}_{request_id}.pkl"
+            filepath = os.path.join(self._log_dir, filename)
+            df = pd.DataFrame([entry])
+            df.to_pickle(filepath)
+        except Exception as e:
+            logger.warning(f"Failed to write NIM request log: {e}")
+
     def _process_batch(self, batch_input, *, batch_data, model_name, **kwargs):
         """
         Process a single batch input for inference using its corresponding batch_data.
@@ -166,16 +249,68 @@ class NimClient:
         tuple
             A tuple (parsed_output, batch_data) for subsequent post-processing.
         """
+        t0 = time.perf_counter()
         if self.protocol == "grpc":
             logger.debug("Performing gRPC inference for a batch...")
             response = self._grpc_infer(batch_input, model_name, **kwargs)
             logger.debug("gRPC inference received response for a batch")
         elif self.protocol == "http":
             logger.debug("Performing HTTP inference for a batch...")
-            response = self._http_infer(batch_input)
+            response = self._http_infer(batch_input, model_name)
             logger.debug("HTTP inference received response for a batch")
         else:
             raise ValueError("Invalid protocol specified. Must be 'grpc' or 'http'.")
+
+        t1 = time.perf_counter()
+
+        # Centralized request/response logging for both protocols and both batching paths
+        try:
+            if self.protocol == "grpc":
+                parameters = kwargs.get("parameters")
+                output_names = kwargs.get("output_names")
+                dtypes = kwargs.get("dtypes")
+                input_names = kwargs.get("input_names")
+
+                serialized_payload = self._serialize_numpy_payload(batch_input)
+                serialized_response = self._serialize_numpy_payload(response)
+
+                self._write_request_log(
+                    protocol="grpc",
+                    model_name=model_name,
+                    endpoint=self._grpc_endpoint,
+                    metadata={
+                        "parameters": parameters,
+                        "output_names": output_names,
+                        "input_names": input_names,
+                        "dtypes": dtypes,
+                        "model_interface": self.model_interface.name(),
+                    },
+                    payload=serialized_payload,
+                    response=serialized_response,
+                    inference_time=t1 - t0,
+                )
+            elif self.protocol == "http":
+                sanitized_headers = dict(self.headers) if hasattr(self, "headers") and self.headers else {}
+                if "Authorization" in sanitized_headers:
+                    sanitized_headers["Authorization"] = "***REDACTED***"
+
+                self._write_request_log(
+                    protocol="http",
+                    model_name=model_name,
+                    endpoint=getattr(self, "endpoint_url", None),
+                    metadata={
+                        "headers": sanitized_headers,
+                        "timeout_seconds": self.timeout,
+                        "max_retries": self.max_retries,
+                        "max_429_retries": self.max_429_retries,
+                        "model_interface": self.model_interface.name(),
+                    },
+                    payload=batch_input,
+                    response=response,
+                    inference_time=t1 - t0,
+                )
+        except Exception as e:
+            logger.warning(f"Failed to log request/response in _process_batch: {e}")
 
         parsed_output = self.model_interface.parse_output(
             response, protocol=self.protocol, data=batch_data, model_name=model_name, **kwargs
@@ -337,7 +472,7 @@ class NimClient:
         else:
             return [response.as_numpy(output.name()) for output in outputs]
 
-    def _http_infer(self, formatted_input: dict) -> dict:
+    def _http_infer(self, formatted_input: dict, model_name: str) -> dict:
         """
         Perform inference using the HTTP protocol, retrying for timeouts or 5xx errors up to 5 times.
 
@@ -404,7 +539,6 @@ class NimClient:
                 else:
                     # Not in our "retry" category => just raise_for_status or return
                     response.raise_for_status()
-                    logger.debug(f"HTTP inference response: {response.json()}")
                     return response.json()
 
             except requests.Timeout:
