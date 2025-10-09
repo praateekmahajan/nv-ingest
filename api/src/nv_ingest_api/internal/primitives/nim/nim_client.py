@@ -468,13 +468,9 @@ class NimClient:
         logger.debug(f"gRPC inference response: {response}")
 
         if len(outputs) == 1:
-            result = response.as_numpy(outputs[0].name())
+            return response.as_numpy(outputs[0].name())
         else:
-            result = [response.as_numpy(output.name()) for output in outputs]
-
-        # Logging handled centrally in _process_batch
-
-        return result
+            return [response.as_numpy(output.name()) for output in outputs]
 
     def _http_infer(self, formatted_input: dict, model_name: str) -> dict:
         """
@@ -543,12 +539,7 @@ class NimClient:
                 else:
                     # Not in our "retry" category => just raise_for_status or return
                     response.raise_for_status()
-                    result = response.json()
-                    logger.debug(f"HTTP inference response: {result}")
-
-                    # Logging handled centrally in _process_batch
-
-                    return result
+                    return response.json()
 
             except requests.Timeout:
                 # Treat timeouts similarly to 5xx => attempt a retry
